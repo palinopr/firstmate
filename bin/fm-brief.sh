@@ -121,7 +121,11 @@ shell_quote() {
 # These bodies are free-form English brief prose, so possessives are inevitable.
 # Keeping the heredoc out of $(...) disarms the trap permanently instead of
 # escaping one apostrophe at a time (issues #166 and #1000).
-# tests/fm-brief.test.sh enforces that no heredoc is reintroduced inside $(...).
+# tests/fm-brief.test.sh is a partial backstop for common plain reintroductions:
+# direct `VAR=$(cat <<EOF` forms, quoted delimiters, multi-line `$(` openers,
+# and quoted-parenthesis evasion. It does not catch grouping, arithmetic,
+# subshell, or case-pattern parentheses. CI's macos-stock-bash job runs the
+# authoritative real bash 3.2 parse for the full class.
 #
 # Trailing newlines are stripped, matching the $(...) semantics this replaced.
 read_block() {
