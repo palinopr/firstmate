@@ -83,7 +83,7 @@ test_parses_under_legacy_bash() {
 # flagged: bash 3.2 parses a heredoc inside `` ` ` `` correctly.
 write_cmdsub_heredoc_scanner() {
   cat > "$1" <<'AWK'
-BEGIN { depth = 0; hd = ""; bad = 0 }
+BEGIN { depth = 0; quote[0] = ""; hd = ""; bad = 0 }
 {
   if (hd != "") {
     t = $0
@@ -94,8 +94,28 @@ BEGIN { depth = 0; hd = ""; bad = 0 }
   if ($0 ~ /^[ \t]*#/) next
   line = $0; n = length(line); i = 1; pending = ""
   while (i <= n) {
-    if (substr(line, i, 2) == "$(") { depth++; i += 2; continue }
-    if (substr(line, i, 1) == ")") { if (depth > 0) depth--; i++; continue }
+    c = substr(line, i, 1)
+    if (quote[depth] == "'") {
+      if (c == "'") quote[depth] = ""
+      i++; continue
+    }
+    if (c == "\\") { i += 2; continue }
+    if (quote[depth] == "\"") {
+      if (c == "\"") { quote[depth] = ""; i++; continue }
+      if (substr(line, i, 2) == "$(") {
+        depth++; quote[depth] = ""; i += 2; continue
+      }
+      i++; continue
+    }
+    if (c == "'") { quote[depth] = "'"; i++; continue }
+    if (c == "\"") { quote[depth] = "\""; i++; continue }
+    if (substr(line, i, 2) == "$(") {
+      depth++; quote[depth] = ""; i += 2; continue
+    }
+    if (c == ")") {
+      if (depth > 0) { delete quote[depth]; depth-- }
+      i++; continue
+    }
     if (substr(line, i, 3) == "<<<") { i += 3; continue }
     if (substr(line, i, 2) == "<<") {
       if (depth > 0) { bad = 1; printf "%s:%d: %s\n", FILENAME, FNR, $0 }
@@ -140,6 +160,26 @@ DOD=$(
 INNER
 )
 EOF
+  # Known bad: quoted close-parens must not hide the later heredoc.
+  cat > "$dir/bad-single-quoted-close.sh" <<'EOF'
+DOD=$(echo ')' >/dev/null; cat <<INNER
+firstmate's brief body
+INNER
+)
+EOF
+  cat > "$dir/bad-double-quoted-close.sh" <<'EOF'
+DOD=$(echo ")" >/dev/null; cat <<INNER
+firstmate's brief body
+INNER
+)
+EOF
+  # Known bad: command substitution remains active inside double quotes.
+  cat > "$dir/bad-double-quoted-cmdsub.sh" <<'EOF'
+DOD="$(cat <<INNER
+firstmate's brief body
+INNER
+)"
+EOF
   # Known good: the fixed form, plus other legitimate heredoc uses.
   cat > "$dir/good-read-block.sh" <<'EOF'
 read_block DOD <<INNER
@@ -162,14 +202,18 @@ cat > "$DOC" <<INNER
 Never write DOD=$(cat <<EOF ... EOF) - it breaks bash 3.2.
 INNER
 EOF
+  # Known good: heredoc-looking text inside quotes is only literal text.
+  cat > "$dir/good-quoted-operator.sh" <<'EOF'
+VALUE=$(printf '%s%s\n' 'single <<INNER text' "double <<INNER text")
+EOF
 
-  for f in bad-inline bad-multiline; do
+  for f in bad-inline bad-multiline bad-single-quoted-close bad-double-quoted-close bad-double-quoted-cmdsub; do
     if out=$(awk -f "$scanner" "$dir/$f.sh" 2>&1); then
       fail "scanner failed to flag known-bad fixture $f.sh (it would not catch issue #1000)"
     fi
     [ -n "$out" ] || fail "scanner flagged $f.sh without reporting the offending line"
   done
-  for f in good-read-block good-plain-heredoc good-group-redirect good-body-mentions; do
+  for f in good-read-block good-plain-heredoc good-group-redirect good-body-mentions good-quoted-operator; do
     out=$(awk -f "$scanner" "$dir/$f.sh" 2>&1) \
       || fail "scanner raised a false positive on $f.sh: $out"
   done
