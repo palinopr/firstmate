@@ -21,7 +21,12 @@
 #
 # Guarding the wording alone (#166 pinned one apostrophe phrase) left the trap
 # armed for the next contributor, which is exactly how #1000 happened. The
-# structural guard below therefore bans the construct itself.
+# actual fix unnests fm-brief.sh's heredocs from command substitutions. The
+# scanner below is only a partial backstop for common plain reintroductions:
+# direct `VAR=$(cat <<EOF` forms, quoted delimiters, multi-line `$(` openers,
+# and quoted-parenthesis evasion. It does not parse grouping, arithmetic,
+# subshell, or case-pattern parentheses. CI's macos-stock-bash job runs the
+# authoritative real bash 3.2 parse for the full class.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -55,16 +60,16 @@ find_legacy_bash() {
   return 1
 }
 
-# The strongest guard: parse bin/fm-brief.sh with a real bash 3.x. This is the
-# check that fails on the unfixed script, and it is what the whole bug class
+# The authoritative guard: parse bin/fm-brief.sh with a real bash 3.x. This is
+# the check that fails on the unfixed script, and it is what the whole bug class
 # comes down to. Linux CI images ship bash 5 only, so this reports honestly
 # rather than passing silently there; CI's macos-stock-bash job runs the real
-# 3.2.57 parse over bin/, and the construct guard below is the portable
-# backstop that still fails everywhere else.
+# 3.2.57 parse over bin/, while the partial scanner below catches common plain
+# reintroductions on every platform.
 test_parses_under_legacy_bash() {
   local legacy out rc version
   if ! legacy=$(find_legacy_bash); then
-    pass "fm-brief.sh: no bash 3.x on this machine; construct guard and CI macos-stock-bash cover the 3.2 parse"
+    pass "fm-brief.sh: no bash 3.x here; partial scanner runs locally and CI macos-stock-bash is authoritative"
     return 0
   fi
   version=$("$legacy" --version 2>/dev/null | head -1)
@@ -75,13 +80,16 @@ test_parses_under_legacy_bash() {
   pass "fm-brief.sh: parses under legacy bash ($legacy)"
 }
 
-# Write the construct scanner to $1. It reports any heredoc operator that is
-# opened while inside an unclosed `$(...)`, which is the whole bug class.
+# Write the partial plain-form scanner to $1. It catches direct
+# `VAR=$(cat <<EOF` forms, quoted delimiters, multi-line `$(` openers, and
+# quoted-parenthesis evasion. A line-oriented depth counter cannot distinguish
+# a substitution-closing `)` from grouping, arithmetic, subshell, or
+# case-pattern parentheses, so CI's macos-stock-bash job is authoritative.
 # Heredoc bodies are tracked and skipped so prose can never sway the result,
 # and full-line comments are ignored so this file and fm-brief.sh may describe
 # the bad construct in words. Backticked substitutions are deliberately not
 # flagged: bash 3.2 parses a heredoc inside `` ` ` `` correctly.
-write_cmdsub_heredoc_scanner() {
+write_plain_cmdsub_heredoc_scanner() {
   cat > "$1" <<'AWK'
 BEGIN { depth = 0; quote[0] = ""; hd = ""; bad = 0 }
 {
@@ -136,14 +144,14 @@ END { exit (bad ? 1 : 0) }
 AWK
 }
 
-# The scanner is only trustworthy if it is itself proven, so every run checks
-# it against known-bad and known-good fixtures before it is believed.
-test_cmdsub_heredoc_scanner_is_calibrated() {
+# The partial scanner is only trustworthy within its stated scope, so every
+# run checks covered bad forms and known-good forms before it is believed.
+test_plain_cmdsub_heredoc_scanner_is_calibrated() {
   local dir scanner f out
   dir="$TMP_ROOT/scanner-calibration"
   mkdir -p "$dir"
   scanner="$dir/scan.awk"
-  write_cmdsub_heredoc_scanner "$scanner"
+  write_plain_cmdsub_heredoc_scanner "$scanner"
 
   # Known bad: the exact shape of the #1000 defect, apostrophe included.
   cat > "$dir/bad-inline.sh" <<'EOF'
@@ -180,6 +188,19 @@ firstmate's brief body
 INNER
 )"
 EOF
+  # Known bad: quoting the delimiter does not avoid the bash 3.2 defect.
+  cat > "$dir/bad-single-quoted-delimiter.sh" <<'EOF'
+DOD=$(cat <<'INNER'
+firstmate's brief body
+INNER
+)
+EOF
+  cat > "$dir/bad-double-quoted-delimiter.sh" <<'EOF'
+DOD=$(cat <<"INNER"
+firstmate's brief body
+INNER
+)
+EOF
   # Known good: the fixed form, plus other legitimate heredoc uses.
   cat > "$dir/good-read-block.sh" <<'EOF'
 read_block DOD <<INNER
@@ -207,7 +228,7 @@ EOF
 VALUE=$(printf '%s%s\n' 'single <<INNER text' "double <<INNER text")
 EOF
 
-  for f in bad-inline bad-multiline bad-single-quoted-close bad-double-quoted-close bad-double-quoted-cmdsub; do
+  for f in bad-inline bad-multiline bad-single-quoted-close bad-double-quoted-close bad-double-quoted-cmdsub bad-single-quoted-delimiter bad-double-quoted-delimiter; do
     if out=$(awk -f "$scanner" "$dir/$f.sh" 2>&1); then
       fail "scanner failed to flag known-bad fixture $f.sh (it would not catch issue #1000)"
     fi
@@ -217,40 +238,105 @@ EOF
     out=$(awk -f "$scanner" "$dir/$f.sh" 2>&1) \
       || fail "scanner raised a false positive on $f.sh: $out"
   done
-  pass "fm-brief.sh: heredoc-in-\$() scanner is calibrated on known-bad and known-good fixtures"
+  pass "fm-brief.sh: plain-form heredoc-in-\$() scanner is calibrated within its stated scope"
 }
 
-# The construct ban. This is the portable half of the fix: it fails on the
-# unfixed script on ANY bash, including the Linux CI images that parse the
-# broken construct happily. Escaping one apostrophe would leave this red.
-test_no_heredoc_nested_in_command_substitution() {
+# These inherited evidence fixtures pin the partial scanner's known boundary.
+# A future scanner improvement should move newly covered cases into the
+# calibration set and update the coverage comments above.
+test_plain_scanner_known_uncovered_constructs() {
+  local dir scanner f out legacy
+  dir="$TMP_ROOT/scanner-calibration"
+  scanner="$dir/scan.awk"
+  [ -f "$scanner" ] || { mkdir -p "$dir"; write_plain_cmdsub_heredoc_scanner "$scanner"; }
+
+  cat > "$dir/boundary-grouping.sh" <<'EOF'
+DOD=$( ( true ); cat <<INNER
+firstmate's brief body
+INNER
+)
+EOF
+  cat > "$dir/boundary-arithmetic.sh" <<'EOF'
+DOD=$(echo $((1 + 1)); cat <<INNER
+firstmate's brief body
+INNER
+)
+EOF
+  cat > "$dir/boundary-subshell.sh" <<'EOF'
+DOD=$( (:; :); cat <<INNER
+firstmate's brief body
+INNER
+)
+EOF
+  cat > "$dir/boundary-case-pattern.sh" <<'EOF'
+DOD=$(case x in x) :;; esac; cat <<INNER
+firstmate's brief body
+INNER
+)
+EOF
+  cat > "$dir/boundary-escaped-paren.sh" <<'EOF'
+DOD=$(echo \) >/dev/null; cat <<INNER
+firstmate's brief body
+INNER
+)
+EOF
+
+  for f in grouping arithmetic subshell case-pattern; do
+    out=$(awk -f "$scanner" "$dir/boundary-$f.sh" 2>&1) \
+      || fail "partial scanner now catches boundary-$f.sh; move it into covered calibration and update the coverage comments: $out"
+    [ -z "$out" ] || fail "partial scanner emitted unexpected output for uncovered boundary-$f.sh: $out"
+  done
+  if out=$(awk -f "$scanner" "$dir/boundary-escaped-paren.sh" 2>&1); then
+    fail "partial scanner failed to catch the covered escaped-parenthesis boundary fixture"
+  fi
+  [ -n "$out" ] || fail "partial scanner caught the escaped-parenthesis fixture without reporting the offending line"
+
+  if legacy=$(find_legacy_bash); then
+    for f in grouping arithmetic subshell case-pattern escaped-paren; do
+      "$legacy" -n "$dir/boundary-$f.sh" 2>/dev/null \
+        && fail "legacy bash ($legacy) unexpectedly parsed boundary-$f.sh"
+    done
+    pass "fm-brief.sh: partial scanner boundary matches inherited bash 3.2 evidence"
+  else
+    pass "fm-brief.sh: partial scanner boundary pinned; no bash 3.x here to reconfirm inherited evidence"
+  fi
+}
+
+# This portable partial backstop catches common plain reintroductions on any
+# bash. Unnesting the heredocs is the actual fix, and CI's macos-stock-bash
+# job is authoritative for grouping, arithmetic, subshell, and case-pattern
+# forms that require real shell parsing.
+test_no_plainly_nested_heredoc_in_command_substitution() {
   local scanner out
   scanner="$TMP_ROOT/scanner-calibration/scan.awk"
-  [ -f "$scanner" ] || { mkdir -p "$TMP_ROOT/scanner-calibration"; write_cmdsub_heredoc_scanner "$scanner"; }
+  [ -f "$scanner" ] || { mkdir -p "$TMP_ROOT/scanner-calibration"; write_plain_cmdsub_heredoc_scanner "$scanner"; }
   if ! out=$(awk -f "$scanner" "$ROOT/bin/fm-brief.sh" 2>&1); then
-    fail "bin/fm-brief.sh nests a heredoc inside \$(...), which breaks bash 3.2 parsing of the whole file.
+    fail "bin/fm-brief.sh contains a plain heredoc nested inside \$(...), a form bash 3.2 can misparse.
+This partial scanner covers direct VAR=\$(cat <<EOF forms, quoted delimiters, multi-line '\$(' openers, and quoted-parenthesis evasion.
+It does not parse grouping, arithmetic, subshell, or case-pattern parentheses.
+CI's macos-stock-bash job is the authoritative bash 3.2 check for the full class.
 Use 'read_block VAR <<EOF' so the heredoc attaches to the call site instead.
 Offending lines:
 $out"
   fi
-  pass "fm-brief.sh: no heredoc is nested inside a command substitution"
+  pass "fm-brief.sh: no plainly nested heredoc is inside a command substitution"
 }
 
-# A real bash 3.x must actually choke on the known-bad fixture. Without this,
-# the scanner could drift into banning a construct that is no longer the bug.
-test_legacy_bash_rejects_the_banned_construct() {
+# A real bash 3.x must actually choke on a covered plain fixture. Without this,
+# the partial scanner could drift away from the defect it is meant to backstop.
+test_legacy_bash_rejects_plain_nested_heredoc() {
   local legacy dir
   if ! legacy=$(find_legacy_bash); then
-    pass "fm-brief.sh: no bash 3.x here to confirm the banned construct still breaks it"
+    pass "fm-brief.sh: no bash 3.x here to reconfirm the covered plain form"
     return 0
   fi
   dir="$TMP_ROOT/scanner-calibration"
   [ -f "$dir/bad-inline.sh" ] || fail "calibration fixtures missing; run the scanner calibration test first"
   "$legacy" -n "$dir/bad-inline.sh" 2>/dev/null \
-    && fail "legacy bash ($legacy) parsed the banned construct; the ban may no longer describe a real defect"
+    && fail "legacy bash ($legacy) parsed the covered plain fixture; the partial scanner may no longer describe a real defect"
   "$legacy" -n "$dir/good-read-block.sh" 2>/dev/null \
     || fail "legacy bash ($legacy) rejected the replacement form 'read_block VAR <<EOF'"
-  pass "fm-brief.sh: legacy bash rejects the banned construct and accepts the replacement"
+  pass "fm-brief.sh: legacy bash rejects the covered plain form and accepts the replacement"
 }
 
 # read_block replaces `VAR=$(cat <<EOF ...)`, so it must reproduce that
@@ -648,9 +734,10 @@ test_scout_and_secondmate_scaffold() {
 
 test_script_parses
 test_parses_under_legacy_bash
-test_cmdsub_heredoc_scanner_is_calibrated
-test_no_heredoc_nested_in_command_substitution
-test_legacy_bash_rejects_the_banned_construct
+test_plain_cmdsub_heredoc_scanner_is_calibrated
+test_plain_scanner_known_uncovered_constructs
+test_no_plainly_nested_heredoc_in_command_substitution
+test_legacy_bash_rejects_plain_nested_heredoc
 test_read_block_matches_command_substitution_semantics
 test_help_includes_entire_header
 test_ship_modes_generate_clean_briefs
