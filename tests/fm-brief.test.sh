@@ -1,14 +1,27 @@
 #!/usr/bin/env bash
 # Behavior tests for bin/fm-brief.sh.
 #
-# Regression coverage for the heredoc-in-command-substitution parse bug (issue
-# #166): each ship-mode branch builds its Definition-of-done text with
-# `VAR=$(cat <<EOF ... EOF)`. Bash's lexer tracks quote state through the
-# heredoc body while it scans for the matching `)` of the command
-# substitution, so a single unescaped apostrophe anywhere in that body breaks
-# parsing of the *entire rest of the script* - `bash -n` fails, not just the
-# generated brief. A plain `cat > file <<EOF ... EOF` (not wrapped in `$(...)`)
-# is unaffected, so the secondmate charter block does not need this guard.
+# Regression coverage for the heredoc-in-command-substitution parse bug
+# (issues #166 and #1000). A `VAR=$(cat <<EOF ... EOF)` body is scanned by
+# bash 3.2 for the closing `)` of the command substitution WITHOUT any
+# understanding of heredocs, so an odd number of `'` or `"` anywhere in that
+# body - an ordinary possessive such as "firstmate's" - is read as an opening
+# quote and swallows the rest of the file. `bash -n` then fails on the whole
+# script, not just the affected block. Quoting the delimiter (`<<'EOF'`) does
+# not help; a plain `cat > file <<EOF` outside `$(...)` is unaffected.
+#
+# Two facts made this ship twice, and both are guarded below:
+#
+#   1. Modern bash (4.x/5.x) parses the construct fine, so a `bash -n` run on
+#      a Linux CI image proves nothing about the interpreter most users have.
+#      `#!/usr/bin/env bash` resolves to 3.2.57 on stock macOS.
+#   2. The scout path `exit`s before bash reads as far as the ship-mode
+#      heredocs, and bash parses scripts incrementally, so the break is latent
+#      until someone scaffolds a ship task.
+#
+# Guarding the wording alone (#166 pinned one apostrophe phrase) left the trap
+# armed for the next contributor, which is exactly how #1000 happened. The
+# structural guard below therefore bans the construct itself.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -18,15 +31,215 @@ TMP_ROOT=$(fm_test_tmproot fm-brief)
 BRIEF_HOME="$TMP_ROOT/home"
 mkdir -p "$BRIEF_HOME/data"
 
-# The script itself must always parse. This is the direct regression test for
-# issue #166: a stray apostrophe in any of the three DOD heredoc bodies
-# (no-mistakes/direct-PR/local-only) breaks `bash -n` on the whole file.
+# The script must parse under the bash running this suite. Necessary but NOT
+# sufficient: on a modern bash this passes even while the script is unusable
+# on stock macOS. test_parses_under_legacy_bash is the one that catches that.
 test_script_parses() {
   local out rc
   out=$(bash -n "$ROOT/bin/fm-brief.sh" 2>&1); rc=$?
   expect_code 0 "$rc" "bash -n bin/fm-brief.sh must parse cleanly (got: $out)"
   [ -z "$out" ] || fail "bash -n bin/fm-brief.sh emitted unexpected output: $out"
   pass "fm-brief.sh: bash -n succeeds"
+}
+
+# Echo the path to a bash 3.x interpreter, or return 1 if this machine has
+# none. FM_TEST_LEGACY_BASH lets an operator point at one explicitly.
+find_legacy_bash() {
+  local candidate
+  for candidate in "${FM_TEST_LEGACY_BASH:-}" /bin/bash /usr/bin/bash; do
+    [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+    case "$("$candidate" --version 2>/dev/null | head -1)" in
+      *"version 3."*) printf '%s\n' "$candidate"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# The strongest guard: parse bin/fm-brief.sh with a real bash 3.x. This is the
+# check that fails on the unfixed script, and it is what the whole bug class
+# comes down to. Linux CI images ship bash 5 only, so this reports honestly
+# rather than passing silently there; CI's macos-stock-bash job runs the real
+# 3.2.57 parse over bin/, and the construct guard below is the portable
+# backstop that still fails everywhere else.
+test_parses_under_legacy_bash() {
+  local legacy out rc version
+  if ! legacy=$(find_legacy_bash); then
+    pass "fm-brief.sh: no bash 3.x on this machine; construct guard and CI macos-stock-bash cover the 3.2 parse"
+    return 0
+  fi
+  version=$("$legacy" --version 2>/dev/null | head -1)
+  out=$("$legacy" -n "$ROOT/bin/fm-brief.sh" 2>&1); rc=$?
+  expect_code 0 "$rc" \
+    "bin/fm-brief.sh must parse under legacy bash ($legacy: $version) - got: $out"
+  [ -z "$out" ] || fail "legacy bash -n emitted unexpected output: $out"
+  pass "fm-brief.sh: parses under legacy bash ($legacy)"
+}
+
+# Write the construct scanner to $1. It reports any heredoc operator that is
+# opened while inside an unclosed `$(...)`, which is the whole bug class.
+# Heredoc bodies are tracked and skipped so prose can never sway the result,
+# and full-line comments are ignored so this file and fm-brief.sh may describe
+# the bad construct in words. Backticked substitutions are deliberately not
+# flagged: bash 3.2 parses a heredoc inside `` ` ` `` correctly.
+write_cmdsub_heredoc_scanner() {
+  cat > "$1" <<'AWK'
+BEGIN { depth = 0; hd = ""; bad = 0 }
+{
+  if (hd != "") {
+    t = $0
+    sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t)
+    if (t == hd) hd = ""
+    next
+  }
+  if ($0 ~ /^[ \t]*#/) next
+  line = $0; n = length(line); i = 1; pending = ""
+  while (i <= n) {
+    if (substr(line, i, 2) == "$(") { depth++; i += 2; continue }
+    if (substr(line, i, 1) == ")") { if (depth > 0) depth--; i++; continue }
+    if (substr(line, i, 3) == "<<<") { i += 3; continue }
+    if (substr(line, i, 2) == "<<") {
+      if (depth > 0) { bad = 1; printf "%s:%d: %s\n", FILENAME, FNR, $0 }
+      rest = substr(line, i + 2)
+      sub(/^-/, "", rest); sub(/^[ \t]+/, "", rest)
+      d = ""
+      if (match(rest, /^"[^"]*"/)) d = substr(rest, RSTART + 1, RLENGTH - 2)
+      else if (match(rest, /^'[^']*'/)) d = substr(rest, RSTART + 1, RLENGTH - 2)
+      else if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) d = substr(rest, RSTART, RLENGTH)
+      if (d != "") pending = d
+      i += 2; continue
+    }
+    i++
+  }
+  if (pending != "") hd = pending
+}
+END { exit (bad ? 1 : 0) }
+AWK
+}
+
+# The scanner is only trustworthy if it is itself proven, so every run checks
+# it against known-bad and known-good fixtures before it is believed.
+test_cmdsub_heredoc_scanner_is_calibrated() {
+  local dir scanner f out
+  dir="$TMP_ROOT/scanner-calibration"
+  mkdir -p "$dir"
+  scanner="$dir/scan.awk"
+  write_cmdsub_heredoc_scanner "$scanner"
+
+  # Known bad: the exact shape of the #1000 defect, apostrophe included.
+  cat > "$dir/bad-inline.sh" <<'EOF'
+DOD=$(cat <<INNER
+- Avoid `--yes`: it would bypass firstmate's authority check.
+INNER
+)
+EOF
+  # Known bad: the same trap opened across two lines.
+  cat > "$dir/bad-multiline.sh" <<'EOF'
+DOD=$(
+  cat <<INNER
+- Avoid `--yes`: it would bypass firstmate's authority check.
+INNER
+)
+EOF
+  # Known good: the fixed form, plus other legitimate heredoc uses.
+  cat > "$dir/good-read-block.sh" <<'EOF'
+read_block DOD <<INNER
+- Avoid `--yes`: it would bypass firstmate's authority check.
+INNER
+EOF
+  cat > "$dir/good-plain-heredoc.sh" <<'EOF'
+cat > "$BRIEF" <<INNER
+firstmate's brief body
+INNER
+EOF
+  cat > "$dir/good-group-redirect.sh" <<'EOF'
+{ DOD=$(cat); } <<INNER
+firstmate's brief body
+INNER
+EOF
+  # Known good: a heredoc body that merely *mentions* the bad construct.
+  cat > "$dir/good-body-mentions.sh" <<'EOF'
+cat > "$DOC" <<INNER
+Never write DOD=$(cat <<EOF ... EOF) - it breaks bash 3.2.
+INNER
+EOF
+
+  for f in bad-inline bad-multiline; do
+    if out=$(awk -f "$scanner" "$dir/$f.sh" 2>&1); then
+      fail "scanner failed to flag known-bad fixture $f.sh (it would not catch issue #1000)"
+    fi
+    [ -n "$out" ] || fail "scanner flagged $f.sh without reporting the offending line"
+  done
+  for f in good-read-block good-plain-heredoc good-group-redirect good-body-mentions; do
+    out=$(awk -f "$scanner" "$dir/$f.sh" 2>&1) \
+      || fail "scanner raised a false positive on $f.sh: $out"
+  done
+  pass "fm-brief.sh: heredoc-in-\$() scanner is calibrated on known-bad and known-good fixtures"
+}
+
+# The construct ban. This is the portable half of the fix: it fails on the
+# unfixed script on ANY bash, including the Linux CI images that parse the
+# broken construct happily. Escaping one apostrophe would leave this red.
+test_no_heredoc_nested_in_command_substitution() {
+  local scanner out
+  scanner="$TMP_ROOT/scanner-calibration/scan.awk"
+  [ -f "$scanner" ] || { mkdir -p "$TMP_ROOT/scanner-calibration"; write_cmdsub_heredoc_scanner "$scanner"; }
+  if ! out=$(awk -f "$scanner" "$ROOT/bin/fm-brief.sh" 2>&1); then
+    fail "bin/fm-brief.sh nests a heredoc inside \$(...), which breaks bash 3.2 parsing of the whole file.
+Use 'read_block VAR <<EOF' so the heredoc attaches to the call site instead.
+Offending lines:
+$out"
+  fi
+  pass "fm-brief.sh: no heredoc is nested inside a command substitution"
+}
+
+# A real bash 3.x must actually choke on the known-bad fixture. Without this,
+# the scanner could drift into banning a construct that is no longer the bug.
+test_legacy_bash_rejects_the_banned_construct() {
+  local legacy dir
+  if ! legacy=$(find_legacy_bash); then
+    pass "fm-brief.sh: no bash 3.x here to confirm the banned construct still breaks it"
+    return 0
+  fi
+  dir="$TMP_ROOT/scanner-calibration"
+  [ -f "$dir/bad-inline.sh" ] || fail "calibration fixtures missing; run the scanner calibration test first"
+  "$legacy" -n "$dir/bad-inline.sh" 2>/dev/null \
+    && fail "legacy bash ($legacy) parsed the banned construct; the ban may no longer describe a real defect"
+  "$legacy" -n "$dir/good-read-block.sh" 2>/dev/null \
+    || fail "legacy bash ($legacy) rejected the replacement form 'read_block VAR <<EOF'"
+  pass "fm-brief.sh: legacy bash rejects the banned construct and accepts the replacement"
+}
+
+# read_block replaces `VAR=$(cat <<EOF ...)`, so it must reproduce that
+# assignment byte for byte - including stripped trailing newlines - or every
+# generated brief silently changes shape. The real helper is extracted from
+# the script rather than retyped, so this cannot drift from the source.
+test_read_block_matches_command_substitution_semantics() {
+  local probe out
+  probe="$TMP_ROOT/read-block-probe.sh"
+  {
+    printf 'set -eu\n'
+    awk '/^read_block\(\) \{/, /^\}/' "$ROOT/bin/fm-brief.sh"
+    cat <<'PROBE'
+WORD=world
+read_block VIA_HELPER <<EOF
+hello $WORD
+a "quoted" line and a (paren)
+trailing text
+EOF
+VIA_CMDSUB=$(cat <<EOF
+hello $WORD
+a "quoted" line and a (paren)
+trailing text
+EOF
+)
+[ "$VIA_HELPER" = "$VIA_CMDSUB" ] || { printf 'MISMATCH\n[%s]\n[%s]\n' "$VIA_HELPER" "$VIA_CMDSUB"; exit 1; }
+printf 'MATCH\n'
+PROBE
+  } > "$probe"
+  out=$(bash "$probe" 2>&1) \
+    || fail "read_block does not match \$(cat <<EOF) semantics: $out"
+  [ "$out" = "MATCH" ] || fail "read_block semantics probe reported: $out"
+  pass "fm-brief.sh: read_block reproduces \$(cat <<EOF) assignment semantics"
 }
 
 test_help_includes_entire_header() {
@@ -116,6 +329,13 @@ test_no_mistakes_dod_wording() {
     "no-mistakes DOD must render literal backticks around help"
   assert_no_grep "no-mistakes' own guidance" "$brief" \
     "no-mistakes DOD regressed to the apostrophe form that breaks bash -n"
+  # The live canary for issue #1000. This possessive is what broke the ship
+  # path under bash 3.2, and it is deliberately KEPT: the construct fix, not
+  # the removal of an apostrophe, is what makes the script parse. If some
+  # future change re-nests these heredocs inside $(...), this sentence stops
+  # rendering and the guards above go red.
+  assert_grep "bypass firstmate's authority check" "$brief" \
+    "no-mistakes DOD lost the possessive that proves apostrophes are safe in these bodies"
   pass "fm-brief.sh: no-mistakes DOD wording avoids the apostrophe regression"
 }
 
@@ -383,6 +603,11 @@ test_scout_and_secondmate_scaffold() {
 }
 
 test_script_parses
+test_parses_under_legacy_bash
+test_cmdsub_heredoc_scanner_is_calibrated
+test_no_heredoc_nested_in_command_substitution
+test_legacy_bash_rejects_the_banned_construct
+test_read_block_matches_command_substitution_semantics
 test_help_includes_entire_header
 test_ship_modes_generate_clean_briefs
 test_faster_paths_use_configured_authority_without_stacked_review

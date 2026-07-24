@@ -324,6 +324,28 @@ jobs:
           command -v jq >/dev/null || { echo "::error::jq is required"; exit 1; }
           /bin/bash -n bin/fm-fleet-snapshot.sh
 
+          # Every bin script must PARSE under stock 3.2, not just the snapshot
+          # consumers. Issue #1000: a `VAR=$(cat <<EOF ...)` body containing an
+          # ordinary possessive broke bin/fm-brief.sh for every macOS operator
+          # while Linux CI stayed green, because bash 4+ parses the construct
+          # fine. Only a real 3.2 parse catches that class.
+          parse_failures=0
+          for script in bin/*.sh bin/backends/*.sh; do
+            [ -f "$script" ] || continue
+            /bin/bash -n "$script" || {
+              echo "::error::$script does not parse under stock macOS bash $BASH_VERSION"
+              parse_failures=$((parse_failures + 1))
+            }
+          done
+          [ "$parse_failures" -eq 0 ] || exit 1
+
+          brief_output=$(/bin/bash tests/fm-brief.test.sh)
+          printf '%s\n' "$brief_output"
+          printf '%s\n' "$brief_output" | grep -q 'parses under legacy bash' || {
+            echo "::error::fm-brief legacy-bash parse guard did not run on the 3.2 lane"
+            exit 1
+          }
+
           snapshot_output=$(/bin/bash tests/fm-fleet-snapshot-view.test.sh)
           printf '%s\n' "$snapshot_output"
           snapshot_count=$(printf '%s\n' "$snapshot_output" | grep -c '^ok - ')
