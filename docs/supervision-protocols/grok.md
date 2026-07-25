@@ -12,6 +12,7 @@ When this session owns supervision and away mode is not active:
 5. `watcher: started ...` or `watcher: attached ...` means a live cycle exists.
    On attach, the background task follows verified identity-matched successors instead of exiting when the first cycle ends.
 6. Failure or missing cycle only: `watcher: FAILED ...` means supervision is down; fix and re-arm.
+   `watcher: cycle closed with a delivered wake ...; no live cycle remains` is still a nonzero close, but it names a benign cause: another arm owned that cycle and already reported its wake, so do not act on it as a second wake, and re-arm because no live cycle remains.
 7. After a successful start or attach status, end the turn.
    The background arm remains the live wait until it returns an actionable wake or failure.
 8. Waiting is silent.
@@ -28,7 +29,7 @@ When you see a background-task-completed system reminder for the arm:
 5. Do not invent a wake from an attach-status line alone.
    Drain the queue and act only on real wake records or a real watcher reason line.
    Re-arm attaches to an existing healthy cycle when one is already present and follows its verified successor chain.
-   See [`watcher-continuity.md`](../watcher-continuity.md) for the arm-layer successor and clean-close failure contract.
+   See [`watcher-continuity.md`](../watcher-continuity.md) for the arm-layer successor and cycle-close contract.
 
 Grok Stop hooks are passive.
 The primary project hook runs `bin/fm-turnend-guard-grok.sh`, which forces at most one same-session follow-up via `grok --resume` when a turn would end blind.

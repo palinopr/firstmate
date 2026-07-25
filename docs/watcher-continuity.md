@@ -12,7 +12,7 @@ Claude's `.claude/settings.json` Stop `asyncRewake` hook (`bin/fm-claude-stop-au
 The hook fires on every Stop, and an eligible primary with supervision need admits one home-scoped owner that foregrounds `bin/fm-watch-arm.sh` inside the hook-owned process tree.
 A numeric session-lock owner that fails the shared `fm_harness_pid_alive` predicate is reclaimed through `bin/fm-lock.sh` before auto-arm state changes, while a live owner, absent lock, or malformed lock keeps the competing hook inert.
 The stale-owner claim occurs only after the existing AFK and supervision-need gates pass.
-While supervision is still needed and away mode remains inactive, an actionable close or typed failure wakes the idle session through exit 2.
+While supervision is still needed and away mode remains inactive, an actionable close or typed nonzero alarm wakes the idle session through exit 2.
 
 ## Actionable wake ordering
 
@@ -27,7 +27,7 @@ Claude's Stop hook starts the successor arm at the next Stop after the handling 
 The durable wake queue preserves actionable events during the residual active-turn window, and the unchanged bounded turn-end guard enforces recovery at Stop when no watcher or auto-arm claim is present.
 No PreToolUse hook denies fleet commands based on watcher status.
 The model no longer re-arms after ordinary wakes.
-Terminal arm-output classification (`started`, `attached`, or `FAILED`) remains defense in depth for the manual recovery path.
+Terminal arm-output classification remains defense in depth for the manual recovery path.
 Codex retains its bounded foreground checkpoint protocol.
 Grok retains its tracked background-task notification protocol.
 No adapter starts a replacement with shell `&`.
@@ -39,10 +39,21 @@ The turn-end guard remains the final backstop rather than the normal continuity 
 `bin/fm-watch-arm.sh` never returns a clean empty success.
 An actionable child output returns that reason normally.
 A zero/empty child return rechecks the home lock and beacon, attaches to a verified healthy successor when one exists, or emits `watcher: FAILED - cycle ended without an actionable reason` and exits nonzero.
-An attached arm follows verified identity-matched successors and reports the same typed failure if that chain ends without one.
+An attached arm follows verified identity-matched successors, and its close stays nonzero if that chain ends without one.
+
+Only the arm that OWNS a watcher child reads that cycle's wake output, so an arm merely attached to the same watcher cannot tell a delivered wake apart from a watcher that vanished.
+Two arms following one watcher is ordinary whenever a manual recovery arm and the Stop-owned auto-arm overlap.
+Before an attached arm calls such a close unexplained it reads the owner's own ledger record for that exact watcher PID and lock identity, anchored at the moment it began following, so an older or reused-PID record cannot answer for the cycle.
+Proof of a delivered wake changes only the claim, to `watcher: cycle closed with a delivered wake pid=<N> (reported by its owning arm); no live cycle remains`.
+It does not change the loudness: that close still exits nonzero, because no live cycle remains and a silent close could leave in-flight work unsupervised with nobody told.
+No proof keeps `watcher: FAILED - cycle ended without an actionable reason` and the same nonzero exit.
+Every adapter therefore recovers exactly as it did before, and a misclassification can only produce wrong wording rather than a missed alarm.
 
 The arm layer appends one tab-separated record per observed cycle to `state/.watch-cycle-exits.log`.
 Each record includes arm and watcher PIDs, start and end timestamps, exit code and signal, classified reason, beacon age, lock identity before and after close, and successor disposition.
+`bin/fm-watch-cycle-lib.sh` owns that record format and the exact-identity attached-close read; `bin/fm-watch-arm.sh` owns the write side and the arm lifecycle state machine.
+A reason carrying the `actionable-` prefix means the cycle closed because the watcher had a real wake to deliver; every other reason means the observer could not account for the close.
+The read requires complete canonical rows and exactly one owner record for that watcher instance, so missing, malformed, truncated, or ambiguous evidence keeps the unexplained wording.
 The file is size-capped through `FM_WATCH_CYCLE_LOG_MAX_BYTES` and `FM_WATCH_CYCLE_LOG_KEEP_LINES`.
 `state/.watch-triage.log` remains only the watcher's bounded absorbed-wake debug log and carries no lifecycle semantics.
 
@@ -53,6 +64,8 @@ Only the watcher process touches `state/.last-watcher-beat`; no helper process c
 
 `tests/fm-pi-watch-extension.test.sh` checks Pi's first-cycle-or-explicit-repair tool metadata and ownership-based redundant-call no-ops, then simulates actionable and empty child closes against the actual Pi and OpenCode close handlers, blocks prompt delivery to prove the successor launches first, verifies single-flight behavior, changes the session lock before close to prove ownership is rechecked, and hangs each successor arm to prove bounded fallback delivery includes the typed restoration failure.
 `tests/fm-watcher-lock.test.sh` covers verified-successor attach, the typed self-eviction failure, bounded and successor-linked lifecycle rows, and a SIGSTOP counterfactual that distinguishes a live PID from a stale beacon before classifying termination.
+It proves the attached-close wording change by driving two real arms against one real watcher until a real wake closes the cycle, which fails against the unchanged arm; that case is the evidence for this behavior.
+Separately, and not as evidence for it, a preservation guard runs the same two-arm shape with the watcher killed instead: it asserts that the pre-existing unexplained-close alarm is not regressed by the ledger read, and it cannot fail against this change because that alarm path is deliberately unchanged.
 `tests/fm-subagent-pretool-check.test.sh` proves Claude retains only the non-status Bash seatbelts.
 `tests/fm-claude-stop-autoarm.test.sh` covers the auto-arm's scope, stale and live session owners, unchanged AFK and need boundaries, single-flight, and exit-2 translation.
 `FM_CLAUDE_LIVE_E2E=1 tests/fm-claude-stop-autoarm-live-e2e.test.sh` starts with the reproduced stale-lock state, runs session start first, completes two tokenless cycles, and checks the competing-live-owner negative control.
